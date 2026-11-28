@@ -3,15 +3,18 @@ Main FastAPI application module.
 Defines API endpoints for authentication, employee data retrieval, and updates.
 """
 from fastapi import FastAPI, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from src.backend.database import SessionLocal, engine, Base
-from src.backend import database, models, crud, data_setup
+from src.backend import database, models, crud, data_setup, assistant
 from src.backend.migrate_db import migrate_database
 import pandas as pd
 
 Base.metadata.create_all(bind=engine)
 # Migrate the database to add new columns
 migrate_database()
+# Import the Kaggle dataset only if the database is empty
+data_setup.seed_if_empty(engine)
 app = FastAPI(
     title="RH Performance and Attrition API",
     description="An API to retrieve employees information and performance.",
@@ -405,3 +408,31 @@ def add_employee(data: dict, db: Session = Depends(get_db)):
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+
+
+# --- Local help assistant (Ollama) ---
+
+@app.get("/assistant/status",
+         summary="Assistant Status",
+         description="Checks that Ollama is reachable and that the assistant model is installed.",
+         operation_id="assistant_status",
+         tags=["assistant"]
+         )
+async def assistant_status():
+    return await assistant.status()
+
+
+@app.post("/assistant/chat",
+          summary="Ask the Help Assistant",
+          description=(
+              "Streams the answer of the local help assistant as NDJSON lines "
+              "({type: thinking|answer|error|done, text}). Body: {messages: [{role, content}], page, lang}."
+          ),
+          operation_id="assistant_chat",
+          tags=["assistant"]
+          )
+async def assistant_chat(data: dict):
+    return StreamingResponse(
+        assistant.chat_stream(data.get("messages") or [], str(data.get("page") or ""), str(data.get("lang") or "en")),
+        media_type="application/x-ndjson",
+    )

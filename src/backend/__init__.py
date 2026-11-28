@@ -1,1 +1,1 @@
-from . import database, models, crud, data_setup
+from . import database, models, crud, data_setup, assistant

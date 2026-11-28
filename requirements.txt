@@ -1,31 +1,15 @@
---extra-index-url https://download.pytorch.org/whl/cpu
-# Web Framework & API
+# Web framework & API
 fastapi
 uvicorn
 
 # Database & ORM
 sqlalchemy
+psycopg[binary]
+python-dotenv
+
+# Local assistant (Ollama client)
+httpx
+
+# Data
 pandas
-
-# Sécurité & Authentification
-passlib[bcrypt]
-python-multipart
-
-# Machine Learning & Data
-scikit-learn
-numpy
-
-# Frontend
-streamlit
-streamlit-option-menu
-requests
-
-# Data Source
 kagglehub
-
-# Graphs & Visualization
-plotly
-
-transformers 
-sentencepiece 
-torch==2.2.0+cpu

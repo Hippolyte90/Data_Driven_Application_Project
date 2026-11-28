@@ -1,0 +1,228 @@
+"""
+Local help assistant powered by Ollama (default model: qwen3:1.7b).
+
+The assistant only explains how to use the application: it has no access to
+employee data. Answers are streamed as NDJSON lines:
+    {"type": "thinking", "text": "..."}   model reasoning (qwen3 thinking models)
+    {"type": "answer",   "text": "..."}   final answer
+    {"type": "error",    "text": "..."}
+    {"type": "done"}
+
+Configuration (environment or .env):
+    OLLAMA_URL    default http://localhost:11434
+    OLLAMA_MODEL  default qwen3:1.7b (about 30–40 s per answer on a CPU).
+                  "qwen3:4b" also works, but that tag is the Thinking-2507 model,
+                  which reasons for several minutes on a CPU before answering.
+"""
+import json
+import os
+from typing import AsyncIterator
+
+import httpx
+
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:1.7b")
+
+_thinking_support: dict[str, bool] = {}
+
+
+async def _supports_thinking(client: httpx.AsyncClient) -> bool:
+    """Asks Ollama once whether the model has the 'thinking' capability."""
+    if OLLAMA_MODEL not in _thinking_support:
+        try:
+            res = await client.post(f"{OLLAMA_URL}/api/show", json={"model": OLLAMA_MODEL})
+            _thinking_support[OLLAMA_MODEL] = "thinking" in (res.json().get("capabilities") or [])
+        except Exception:
+            return False
+    return _thinking_support[OLLAMA_MODEL]
+
+MAX_HISTORY = 8          # messages kept from the conversation
+MAX_MESSAGE_CHARS = 2000  # per message
+
+APP_GUIDE = """
+# Perform Employee Track — user guide
+
+Perform Employee Track is an HR web application to track employee performance, analyse attrition
+(employees leaving the company) and visualise HR indicators. Data: 1,470 employees of the IBM HR
+Analytics dataset, split into 3 departments: Sales, Research & Development (R&D), Human Resources (HR).
+
+## Account
+- Login page: two tabs, "Log in" and "Sign up". First create an account (email + password) in
+  "Sign up", then log in. There is no password reset: create a new account if needed.
+- Log out: click the avatar with your initials (top right) -> "Log out".
+- Language: EN / FR switch in the header (top right; on mobile it is in the avatar menu).
+
+## Layout
+- Left sidebar, 3 sections: "Overview" (Dashboard), "Departments" (Sales, Research & Development,
+  Human Resources), "People" (Employees directory, Add employee). "Help" is at the bottom.
+- Header: current page title, quick search box "Go to employee ID…" (type an ID and press Enter to
+  open that employee's profile), language switch, avatar menu.
+- On a phone, open the sidebar with the menu button (three lines) at the top left.
+- Light/dark mode follows the operating system setting.
+
+## Dashboard (Overview)
+- Greeting, buttons "Employees" and "Add employee".
+- 4 indicators: total employees, attrition rate (target under 10%: Healthy <=10%, Watch 10–15%,
+  Critical >15%), average job satisfaction on a 1–4 scale (Critical <2, Watch <3, Healthy >=3),
+  average monthly income.
+- "Departments at a glance": one card per department (employees, attrition, satisfaction); click a
+  card to open that department's page.
+- Charts: average performance rating by department; work-life balance by department (share of
+  employees at each level 1 Bad, 2 Good, 3 Better, 4 Best); attrition by age group; attrition by
+  overtime. Hover (or focus with Tab) a bar to see exact values. Each chart has a "Chart / Table"
+  switch to read the numbers as a table.
+- "Employees to watch": active employees with job satisfaction 1–2 and work-life balance 1. Click an
+  ID to open the profile.
+
+## Department pages (Sales, R&D, HR)
+- Indicators for the department (employees, average income, attrition, satisfaction).
+- Charts: attrition rate by job role; job satisfaction by job role (levels 1 Low to 4 Very high).
+- Department data table: filter box, click a column header to sort (click again to reverse),
+  pagination, "Export CSV" button, click an ID to open the profile.
+
+## Employees directory (People > Employees)
+- All employees in one table. Filters: department buttons (All / Sales / R&D / HR) and a status list
+  (All statuses / Active / Left). Text filter box, sortable columns, pagination.
+- "Export CSV" downloads the rows currently shown by the filters (opens in Excel).
+
+## Employee profile
+- Open it from the header quick search, or by clicking an ID in any table.
+- Shows department, job role, income, years at company, age, satisfaction scores, performance rating,
+  evaluation rating, comment, and attrition status (Active / Left).
+- "Evaluation and comment" form: set the evaluation rating from 0 to 10 with the slider (step 0.1),
+  write a comment, then click "Save changes". The profile updates immediately.
+- If the ID does not exist, a "No employee found" message is shown.
+
+## Add employee (People > Add employee)
+- Form in 5 sections: 1. Identification & personal details (ID auto-generated by default; untick
+  "Auto-generate ID" to type one — it must not already exist), 2. Job & department (the job role list
+  depends on the selected department), 3. Compensation, 4. History & tenure,
+  5. Satisfaction & performance ratings (sliders from 1 to 4).
+- Default values are pre-filled. Click "Register employee": a confirmation shows the assigned ID with
+  a "View profile" link. Employees added during the session are listed below the form.
+
+## Help page
+- Project team with LinkedIn links, technical support information.
+
+## Definitions
+- Attrition rate: share of employees who left the company (Attrition = Yes / status "Left").
+- Satisfaction, involvement, work-life balance and performance ratings use a 1–4 scale (4 = best).
+- Evaluation rating: score from 0 to 10 given by the HR manager in the employee profile.
+""".strip()
+
+SYSTEM_PROMPT = f"""You are the built-in help assistant of the "Perform Employee Track" HR application.
+Your only job is to explain to HR managers how to use the application, based strictly on the user guide below.
+
+Rules:
+- Answer in {{language}}, even if the guide is in English. Translate UI labels only if the interface is in that language; otherwise quote them exactly.
+- Be short and practical: numbered steps for "how to" questions, 2–6 steps, mention the exact button or menu names.
+- The user is currently on the page: {{page}}. Use it when relevant ("on this page…").
+- You have NO access to employee data, figures or the database. If asked for data (e.g. a salary, who is leaving), explain where in the app to find it instead.
+- If the question is unrelated to the application, say briefly that you can only help with using Perform Employee Track.
+- Never invent features that are not in the guide. If something is not possible, say so.
+- Keep your reasoning brief.
+
+{APP_GUIDE}
+"""
+
+PAGE_NAMES = {
+    "/dashboard": "Dashboard (Overview)",
+    "/dashboard/sales": "Sales department page",
+    "/dashboard/rd": "Research & Development department page",
+    "/dashboard/hr": "Human Resources department page",
+    "/employees": "Employees directory",
+    "/employees/new": "Add employee form",
+    "/help": "Help page",
+}
+
+
+def _page_name(path: str) -> str:
+    if path in PAGE_NAMES:
+        return PAGE_NAMES[path]
+    if path.startswith("/employees/"):
+        return "Employee profile"
+    return "unknown page"
+
+
+def _clean_messages(messages: list) -> list[dict]:
+    """Keeps only user/assistant turns (no system injection), truncated."""
+    cleaned = []
+    for m in messages[-MAX_HISTORY:]:
+        if not isinstance(m, dict):
+            continue
+        role, content = m.get("role"), m.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            cleaned.append({"role": role, "content": content.strip()[:MAX_MESSAGE_CHARS]})
+    return cleaned
+
+
+def _line(kind: str, text: str = "") -> bytes:
+    return (json.dumps({"type": kind, "text": text}, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+async def status() -> dict:
+    """Is Ollama reachable and is the model installed?"""
+    try:
+        async with httpx.AsyncClient(timeout=3) as client:
+            res = await client.get(f"{OLLAMA_URL}/api/tags")
+            res.raise_for_status()
+            names = {m.get("name") for m in res.json().get("models", [])}
+        installed = OLLAMA_MODEL in names or f"{OLLAMA_MODEL}:latest" in names
+        return {"available": installed, "model": OLLAMA_MODEL, "reason": None if installed else "model_missing"}
+    except Exception:
+        return {"available": False, "model": OLLAMA_MODEL, "reason": "ollama_unreachable"}
+
+
+async def chat_stream(messages: list, page: str = "", lang: str = "en") -> AsyncIterator[bytes]:
+    history = _clean_messages(messages)
+    if not history or history[-1]["role"] != "user":
+        yield _line("error", "Empty question.")
+        yield _line("done")
+        return
+
+    language = "French" if lang == "fr" else "English"
+    payload = {
+        "model": OLLAMA_MODEL,
+        "stream": True,
+        "keep_alive": "30m",
+        "options": {"temperature": 0.3, "num_ctx": 8192, "num_predict": 1024},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT.replace("{language}", language).replace("{page}", _page_name(page))},
+            *history,
+        ],
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10, read=300)) as client:
+            if await _supports_thinking(client):
+                # Thinking models: keep the reasoning out of the answer (sent as "thinking" lines)
+                payload["think"] = True
+                payload["options"]["num_predict"] = 4096
+            async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=payload) as res:
+                if res.status_code == 404:
+                    yield _line("error", f"Model '{OLLAMA_MODEL}' is not installed. Run: ollama pull {OLLAMA_MODEL}")
+                    return
+                if res.status_code >= 400:
+                    body = (await res.aread()).decode("utf-8", "replace")[:300]
+                    yield _line("error", f"Ollama error {res.status_code}: {body}")
+                    return
+                async for raw in res.aiter_lines():
+                    if not raw.strip():
+                        continue
+                    chunk = json.loads(raw)
+                    if chunk.get("error"):
+                        yield _line("error", chunk["error"])
+                        return
+                    msg = chunk.get("message") or {}
+                    if msg.get("thinking"):
+                        yield _line("thinking", msg["thinking"])
+                    if msg.get("content"):
+                        yield _line("answer", msg["content"])
+                    if chunk.get("done"):
+                        break
+    except httpx.ConnectError:
+        yield _line("error", f"Ollama is not reachable at {OLLAMA_URL}. Start Ollama and try again.")
+    except httpx.TimeoutException:
+        yield _line("error", "The model took too long to answer. Try again or use a smaller model.")
+    finally:
+        yield _line("done")

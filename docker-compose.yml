@@ -3,25 +3,24 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    volumes:
-      - ./src:/app/src
-      - ./data:/app/data
-    working_dir: /app
     ports:
       - "8000:8000"
     environment:
-      - PYTHONUNBUFFERED=1
+      # Read from .env at the project root; empty = local SQLite in ./data
+      - DATABASE_URL=${DATABASE_URL:-}
+      # Local assistant: Ollama runs on the host machine, outside Docker
+      - OLLAMA_URL=${OLLAMA_URL_DOCKER:-http://host.docker.internal:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3:1.7b}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
 
   frontend:
     build:
-      context: .
-      dockerfile: Dockerfile.frontend
-    volumes:
-      - ./src:/app/src
-      - ./data:/app/data
-      - ./app:/app/app
+      context: ./frontend
     ports:
-      - "8501:8501"
+      - "3000:3000"
     environment:
       - API_URL=http://backend:8000
     depends_on:

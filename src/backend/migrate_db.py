@@ -1,51 +1,33 @@
 """
 Migration script to add evaluation_note and comment columns
 to the employees table if they do not already exist.
+Works with any database supported by SQLAlchemy (SQLite, PostgreSQL/Supabase...).
 """
-import sqlite3
-from pathlib import Path
+from sqlalchemy import inspect, text
+
+from .database import engine
+
 
 def migrate_database():
     """Adds evaluation_note and comment columns to the employees table."""
-    db_path = Path(__file__).resolve().parent.parent.parent / "data" / "hr_database.db"
-    
-    if not db_path.exists():
-        print(f"Database not found: {db_path}")
-        print("The database will be created automatically on next startup.")
+    inspector = inspect(engine)
+    if not inspector.has_table("employees"):
+        print("Table 'employees' not found; it will be created on startup.")
         return
-    
-    conn = sqlite3.connect(str(db_path))
-    cursor = conn.cursor()
-    
+
+    columns = {col["name"] for col in inspector.get_columns("employees")}
+    new_columns = {"evaluation_note": "REAL", "comment": "TEXT"}
+
     try:
-        # Check if columns already exist
-        cursor.execute("PRAGMA table_info(employees)")
-        columns = [col[1] for col in cursor.fetchall()]
-        
-        # Add evaluation_note if it doesn't exist
-        if 'evaluation_note' not in columns:
-            print("Adding column 'evaluation_note'...")
-            cursor.execute("ALTER TABLE employees ADD COLUMN evaluation_note REAL")
-            print("✓ Column 'evaluation_note' added successfully.")
-        else:
-            print("✓ Column 'evaluation_note' already exists.")
-        
-        # Add comment if it doesn't exist
-        if 'comment' not in columns:
-            print("Adding column 'comment'...")
-            cursor.execute("ALTER TABLE employees ADD COLUMN comment TEXT")
-            print("✓ Column 'comment' added successfully.")
-        else:
-            print("✓ Column 'comment' already exists.")
-        
-        conn.commit()
-        print("\n✅ Migration completed successfully!")
-        
+        with engine.begin() as conn:
+            for name, sql_type in new_columns.items():
+                if name not in columns:
+                    print(f"Adding column '{name}'...")
+                    conn.execute(text(f"ALTER TABLE employees ADD COLUMN {name} {sql_type}"))
+                    print(f"✓ Column '{name}' added successfully.")
     except Exception as e:
-        conn.rollback()
         print(f"Error during migration: {e}")
-    finally:
-        conn.close()
+
 
 if __name__ == "__main__":
     migrate_database()

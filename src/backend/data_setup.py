@@ -1,74 +1,109 @@
+"""
+Loads the IBM HR Analytics dataset (Kaggle) into the database.
+
+`seed_if_empty()` is called at API startup: it only imports the dataset when the
+`employees` table is empty, so employees added or edited in the app are kept
+across restarts.
+
+Run `python -m src.backend.data_setup --force` to wipe and re-import the dataset.
+"""
+import os
+import sys
+
 import kagglehub
 import pandas as pd
-import os
-from pathlib import Path
-from sqlalchemy import create_engine
+from sqlalchemy import inspect, text
 
-#  Useful colomns
-useful_cols = ['id','Age', 'Attrition',
-               'Department', 'Education', 'JobRole', 
-                'MonthlyIncome', 'EnvironmentSatisfaction',
-                'JobInvolvement', 'RelationshipSatisfaction', 
-                'PerformanceRating', 'JobSatisfaction','WorkLifeBalance']
+# Useful columns for the department tables
+useful_cols = ['id', 'Age', 'Attrition',
+               'Department', 'Education', 'JobRole',
+               'MonthlyIncome', 'EnvironmentSatisfaction',
+               'JobInvolvement', 'RelationshipSatisfaction',
+               'PerformanceRating', 'JobSatisfaction', 'WorkLifeBalance']
 
 organized_cols = [col for col in useful_cols if col != "Department"]
 
-# Function to retrieve the useful part of the dataset specific for each department
+DATASET_TABLES = ["employees", "sales", "RD", "HR"]
+
+
 def data_department(department_name, data_df):
+    """Returns the useful part of the dataset for one department."""
     use_df = data_df[useful_cols]
-    data_dep =  use_df[use_df["Department"] == department_name]
+    data_dep = use_df[use_df["Department"] == department_name]
     data_dep = data_dep.reset_index(drop=True)
     data_dep = data_dep.drop(columns=["Department"])
-    data_dep = data_dep[organized_cols]
-    return data_dep
+    return data_dep[organized_cols]
 
-def setup_db():
+
+def _get_engine(engine=None):
+    if engine is None:
+        from .database import engine as default_engine
+        engine = default_engine
+    return engine
+
+
+def _employees_count(engine) -> int:
+    if not inspect(engine).has_table("employees"):
+        return 0
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT COUNT(*) FROM employees")).scalar() or 0
+
+
+def setup_db(engine=None):
+    """Downloads the dataset and replaces the content of the dataset tables."""
+    engine = _get_engine(engine)
+
     print("Downloading data...")
     path = kagglehub.dataset_download("pavansubhasht/ibm-hr-analytics-attrition-dataset")
     csv_file = "WA_Fn-UseC_-HR-Employee-Attrition.csv"
-    # define the database path
-    db_path = Path(__file__).resolve().parent.parent.parent / "data" / "hr_database.db"
-    print(db_path)
-    csv_path = os.path.join(path, csv_file)
-    df = pd.read_csv(csv_path)
-    
-    # Added default evaluation score, evaluation note and comments column for HR.
+    df = pd.read_csv(os.path.join(path, csv_file))
+
+    # Default evaluation score, evaluation note and comment columns for HR
     df['score'] = 0.0
     df['evaluation_note'] = None
     df['comment'] = ""
-    
-    # We use EmployeeNumber as the ID
+
+    # EmployeeNumber is used as the ID
     df = df.rename(columns={'EmployeeNumber': 'id'})
-    
-    # Ensure parent directory exists so SQLite can create the file
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine('sqlite:////' + str(db_path))
-    if df.to_sql('employees', engine, if_exists='replace', index=False):
-        print(f"'hr_database.db' database created with {len(df)} employees.")
-        
-    else:
-        print("Error creating the database.")
-    
-    # Sales department
-    sales_df = data_department("Sales", df)
-    
-    if sales_df.to_sql('sales', engine, if_exists='replace', index=False):
-        print(f"Sales table created with {len(sales_df)} employees.")
-    else:
-        print("Error creating the Sales table.")
-    
-    # Research & Development department
-    rnd_df = data_department("Research & Development", df)
-    if rnd_df.to_sql('RD', engine, if_exists='replace', index=False):
-        print(f"RD table created with {len(rnd_df)} employees.")
-    else:
-        print("Error creating the RD table.")
-    
-    # Human Resources department
-    hr_df = data_department("Human Resources", df)
-    if hr_df.to_sql('HR', engine, if_exists='replace', index=False):
-        print(f"HR table created with {len(hr_df)} employees.")
-    else:
-        print("Error creating the HR table.")
+
+    # Create the tables from the SQLAlchemy models (keeps primary keys and types)
+    from . import models
+    from .database import Base
+    Base.metadata.create_all(bind=engine)
+
+    # Empty the dataset tables (users_rh is never touched)
+    existing = set(inspect(engine).get_table_names())
+    with engine.begin() as conn:
+        for table in DATASET_TABLES:
+            if table in existing:
+                conn.execute(text(f'DELETE FROM "{table}"'))
+
+    # Keep only the columns defined in the models, then append
+    emp_cols = [c.name for c in models.Employee.__table__.columns if c.name in df.columns]
+    df[emp_cols].to_sql('employees', engine, if_exists='append', index=False, chunksize=500)
+    print(f"Employees table filled with {len(df)} employees.")
+
+    for table, department in [("sales", "Sales"),
+                              ("RD", "Research & Development"),
+                              ("HR", "Human Resources")]:
+        dep_df = data_department(department, df)
+        dep_df.to_sql(table, engine, if_exists='append', index=False, chunksize=500)
+        print(f"{table} table filled with {len(dep_df)} employees.")
+
+
+def seed_if_empty(engine=None):
+    """Imports the dataset only if the employees table is missing or empty."""
+    engine = _get_engine(engine)
+    if _employees_count(engine) > 0:
+        return
+    try:
+        setup_db(engine)
+    except Exception as exc:
+        print(f"Could not import the dataset: {exc}")
+
+
 if __name__ == "__main__":
-    setup_db()
+    if "--force" in sys.argv:
+        setup_db()
+    else:
+        seed_if_empty()

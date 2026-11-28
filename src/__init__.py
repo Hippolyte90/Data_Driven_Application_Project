@@ -1,2 +1,1 @@
-from .backend import *
-from .frontend import *
+from . import backend
