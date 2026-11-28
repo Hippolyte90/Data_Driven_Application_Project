@@ -137,8 +137,6 @@ docker compose up --build
 
 > ⚠️ Passwords of HR accounts are currently stored in plain text in the database. Do not reuse a real password.
 
-## 👥 Authors
+## 👥 Author
 
 - **Hippolyte SODJINOU** - Data Scientist / Developer
-- **Nercy Chancelle Nisabwe** - Data Scientist / Data Analyst
-- **Danélius D. ADJENIA** - Data Scientist / Full Stack
